@@ -1302,7 +1302,7 @@ var Disegno = (function () {
 <script id="suono">
 var Suono = (function () {
   'use strict';
-  var ctx = null, master = null, instrumentInput = null, reverb = null, volume = 0.7, bufferCache = {}, wave = null;
+  var ctx = null, master = null, instrumentInput = null, sequenceInstrumentBus = null, sequenceInstrumentInput = null, reverb = null, volume = 0.7, bufferCache = {}, wave = null;
   var soundfontNames = { chitarra: 'acoustic_guitar_steel', piano: 'acoustic_grand_piano' };
   var soundfonts = {}, soundfontLoads = {};
   function hz(m) { return 440 * Math.pow(2, (m - 69) / 12); }
@@ -1337,35 +1337,40 @@ var Suono = (function () {
       reverb = ctx.createConvolver();
       reverb.buffer = makeReverbBuffer(ctx);
       instrumentInput = makeInstrumentBus(master);
+      sequenceInstrumentBus = ctx.createGain();
+      sequenceInstrumentBus.gain.value = 3;
+      sequenceInstrumentBus.connect(master);
+      sequenceInstrumentInput = makeInstrumentBus(sequenceInstrumentBus);
       wave = ctx.createPeriodicWave(new Float32Array([0, 0, 0, 0, 0, 0, 0]), new Float32Array([0, 1, 0.55, 0.3, 0.16, 0.08, 0.04]));
     }
     if (ctx.state === 'suspended') ctx.resume();
     return true;
   }
-  function loadSoundfont(kind) {
-    if (soundfonts[kind]) return Promise.resolve(soundfonts[kind]);
-    if (soundfontLoads[kind]) return soundfontLoads[kind];
+  function loadSoundfont(kind, destination) {
+    var cacheKey = kind + (destination && destination !== instrumentInput ? ':sequence' : ':main');
+    if (soundfonts[cacheKey]) return Promise.resolve(soundfonts[cacheKey]);
+    if (soundfontLoads[cacheKey]) return soundfontLoads[cacheKey];
     if (!window.Soundfont || typeof window.Soundfont.instrument !== 'function') {
       return Promise.reject(new Error('Il lettore dei campioni audio non è disponibile.'));
     }
     var request;
     try {
       request = window.Soundfont.instrument(ctx, soundfontNames[kind], {
-        soundfont: 'FluidR3_GM', format: 'mp3', destination: instrumentInput,
+        soundfont: 'FluidR3_GM', format: 'mp3', destination: destination || instrumentInput,
         gain: 0.75, attack: 0.006, decay: 0.12, sustain: 0.65, release: 0.35
       });
     } catch (error) {
       return Promise.reject(error);
     }
-    soundfontLoads[kind] = Promise.resolve(request).then(function (instrument) {
-      soundfonts[kind] = instrument;
-      soundfontLoads[kind] = null;
+    soundfontLoads[cacheKey] = Promise.resolve(request).then(function (instrument) {
+      soundfonts[cacheKey] = instrument;
+      soundfontLoads[cacheKey] = null;
       return instrument;
     }, function (error) {
-      soundfontLoads[kind] = null;
+      soundfontLoads[cacheKey] = null;
       throw error;
     });
-    return soundfontLoads[kind];
+    return soundfontLoads[cacheKey];
   }
   // Corda pizzicata (Karplus-Strong): una linea di ritardo di rumore, filtrata a ogni giro.
   function pluckBuffer(midi) {
@@ -1473,10 +1478,11 @@ var Suono = (function () {
     if (!ensure()) return Promise.resolve(null);
     var bus = ctx.createGain();
     bus.connect(master);
-    var seqInstrumentInput = makeInstrumentBus(bus);
+    sequenceInstrumentBus.gain.cancelScheduledValues(ctx.currentTime);
+    sequenceInstrumentBus.gain.setValueAtTime(3, ctx.currentTime);
     var kinds = ['chitarra', 'piano'];
     return Promise.all(kinds.map(function (kind) {
-      return loadSoundfont(kind).then(function (instrument) {
+      return loadSoundfont(kind, sequenceInstrumentInput).then(function (instrument) {
         return { kind: kind, instrument: instrument, error: null };
       }, function (error) {
         console.error('Could not load the sampled ' + kind + ' sound.', error);
@@ -1494,17 +1500,19 @@ var Suono = (function () {
         chitarra: function (midis, when, hold, upstroke) {
           var notes = upstroke ? midis.slice().reverse() : midis;
           if (guitar) sampledGuitarAt(guitar, notes, when, 0.035, hold, upstroke ? 0.7 : 1);
-          else chitarraAt(notes, when, 0.035, hold, seqInstrumentInput, upstroke ? 0.7 : 1);
+          else chitarraAt(notes, when, 0.035, hold, sequenceInstrumentInput, upstroke ? 0.7 : 1);
         },
         piano: function (midis, when, hold, gain) {
           if (piano) sampledPianoAt(piano, midis, when, hold, gain);
-          else pianoAt(midis, when, hold, seqInstrumentInput, gain);
+          else pianoAt(midis, when, hold, sequenceInstrumentInput, gain);
         },
         stop: function () {
           if (guitar) guitar.stop(ctx.currentTime);
           if (piano) piano.stop(ctx.currentTime);
           bus.gain.cancelScheduledValues(ctx.currentTime);
           bus.gain.setTargetAtTime(0, ctx.currentTime, 0.015);
+          sequenceInstrumentBus.gain.cancelScheduledValues(ctx.currentTime);
+          sequenceInstrumentBus.gain.setTargetAtTime(0, ctx.currentTime, 0.015);
           setTimeout(function () { bus.disconnect(); }, 400);
         }
       };
